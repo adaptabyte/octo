@@ -1,0 +1,14 @@
+{
+ "exe": "/path/to/octo/build/octo",
+ "args": ["--pack", "/path/to/packs/dsv41-1214-maya-dspark", "--max-context", "131072"],
+ "cwd": "/path/to/octo",
+ "tokenizer": "/path/to/packs/dsv41-1214-maya/tokenizer",
+ "model_name": "deepseek-v4.1-flash",
+ "log": "/path/to/octo/octo.log",
+ "lib_dirs": ["/usr/local/cuda-13.1/bin", "/usr/local/cuda-13.1/lib64"],
+ "port": 8080,
+ "engine_ready_s": 3600,
+ "gpu": [0, 1, 2, 3, 4, 5, 6, 7],
+ "host": "127.0.0.1",
+ "env": {"CUDA_DEVICE_ORDER": "PCI_BUS_ID"}
+}
