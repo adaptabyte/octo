@@ -23,8 +23,8 @@ void* Engine::vram(int r, size_t bytes) { CK(cudaSetDevice(card_[r].dev)); void*
 static uint64_t sum_of(const uint8_t* p, size_t n) { uint64_t a = n, b = 1; for (; n >= 16; p += 16, n -= 16) { uint64_t x[2]; std::memcpy(x, p, 16); a = _mm_crc32_u64(a, x[0]); b = _mm_crc32_u64(b, x[1]); } for (; n; ++p, --n) a = _mm_crc32_u8((uint32_t) a, *p); return a << 32 ^ b; }
 void* Engine::put(int r, const void* src, size_t bytes) { void* p = vram(r, bytes); CK(cudaMemcpy(p, src, bytes, cudaMemcpyHostToDevice)); put_.push_back({r, p, bytes, sum_of((const uint8_t*) src, bytes)}); return p; }
 int Engine::verify() {
-    int bad = 0; uint64_t all = 0; for (size_t i = 0; i < put_.size(); ++i) { const Put& x = put_[i]; std::vector<uint8_t> v(x.n); CK(cudaSetDevice(card_[x.r].dev)); CK(cudaMemcpy(v.data(), x.p, x.n, cudaMemcpyDeviceToHost)); if (i < weights_) all += x.sum * 0x9E3779B97F4A7C15ull + (uint64_t) x.r; if (sum_of(v.data(), x.n) != x.sum) { ++bad; info("wrong: a block of %zu bytes on card %d, number %zu", x.n, x.r, i); } }
-    all += sum_of((const uint8_t*) embed_.data(), embed_.size() * 2); for (const auto& b : bias_) all += sum_of((const uint8_t*) b.data(), b.size() * 4); info("%zu blocks of dense weights checked, %d wrong; their sum %016llx", put_.size(), bad, (unsigned long long) all); return bad + cache_->verify();
+    int bad = 0; uint64_t all = 0; for (const Put& x : put_) { std::vector<uint8_t> v(x.n); CK(cudaSetDevice(card_[x.r].dev)); CK(cudaMemcpy(v.data(), x.p, x.n, cudaMemcpyDeviceToHost)); all ^= x.sum * 0x9E3779B97F4A7C15ull + x.n; if (sum_of(v.data(), x.n) != x.sum) { ++bad; info("wrong: a block of %zu bytes on card %d, number %d", x.n, x.r, (int) (&x - put_.data())); } }
+    all ^= sum_of((const uint8_t*) embed_.data(), embed_.size() * 2); for (const auto& b : bias_) all += sum_of((const uint8_t*) b.data(), b.size() * 4); info("%zu blocks of dense weights checked, %d wrong; their sum %016llx", put_.size(), bad, (unsigned long long) all); return bad + cache_->verify();
 }
 
 // a matrix's block [r0, r0 + nr) x [c0, c0 + nc) of codes, row major, and its scales
@@ -90,7 +90,7 @@ void Engine::load_dense() {
         const std::string Q = prefix(NLT - 1); const auto dn = pack.f32(Q + "norm.weight"), cf = pack.f32(Q + "confidence_head.proj.weight"); for (int t = 0; t < NT; ++t) { card_[t].dnorm = (const float*) put(t, &dn[(size_t) t * S], S * 4); card_[t].conf = (const float*) put(t, &cf[(size_t) t * S], S * 4); } conf_mk_.assign(cf.begin() + D, cf.end());
         mk_embed_.resize((size_t) VOCAB * 256); mk_head_.resize((size_t) VOCAB * 256); pack.read(Q + "markov_head.embed.weight", mk_embed_.data()); pack.read(Q + "markov_head.head.weight", mk_head_.data());
     }
-    weights_ = put_.size(); info("dense weights on the trunk cards: %.2f GB each, %.1f s", card_[0].used / 1e9, (now_us() - t0) / 1e6);
+    info("dense weights on the trunk cards: %.2f GB each, %.1f s", card_[0].used / 1e9, (now_us() - t0) / 1e6);
 }
 // page-locked RAM for the mailboxes, cut from one region of huge pages
 template <class T> static T* ram(size_t bytes, int fill = 0xff) {
@@ -110,7 +110,7 @@ void Engine::mailboxes() {
             m.boxA[p] = peer(t, (size_t) NT * kW * MA); m.boxB[p] = peer(t, (size_t) NT * kW * S); m.boxC[p] = (uint32_t*) peer(t, (size_t) kUD * kUnitWords); m.boxD[p] = peer(t, (size_t) NT * kW * S); m.boxG[p] = peer(t, (size_t) NT * kW * MGT); m.boxT[p] = peer(t, (size_t) NT * kW * MT);
             m.x1[p] = ubox(t, (size_t) kUS * kUnitWords); m.q[p] = ubox(t, (size_t) kW * HT * HDIM / 2); m.xo[p] = ubox(t, (size_t) 2 * 128 * kUnitWords); m.z[p] = ubox(t, (size_t) 64 * kUnitWords); m.ar[p] = ubox(t, (size_t) 6 * kW * (RT / 32) * 16); m.as_[p] = ubox(t, (size_t) (FT ? FT / 32 : 1) * kUnitWords); m.planv[p] = ubox(t, (size_t) kPlan * 4); CK(cudaMemset(m.planv[p], 0, (size_t) kPlan * 16));
             m.sc[p] = box(t, (size_t) kW * kGroups * 128); m.agg1[p] = box(t, (size_t) kW * kUS * 32); m.agg2[p] = box(t, (size_t) kW * kUS * 32); m.aggG[p] = box(t, (size_t) kW * kUS * 32); m.cA[p] = box(t, kW * 32); m.cF[p] = box(t, kW * 32); m.rdy[p] = box(t, 2 * kW); m.egr[p] = ubox(t, (size_t) 192 * kUnitWords);
-            ramD_[p][t] = ram<float>((size_t) NX * kW * S * 4); ramC_[p][t] = ram<uint32_t>((size_t) kUS * kUnitWords * 4); ramR_[p][t] = ram<float>((size_t) kW * MR * 4); m.ramD[p] = ramD_[p][t]; m.ramC[p] = ramC_[p][t]; m.ramR[p] = ramR_[p][t];
+            ramD_[p][t] = ram<float>((size_t) (NX + 1) * kW * S * 4); ramC_[p][t] = ram<uint32_t>((size_t) kUS * kUnitWords * 4); ramR_[p][t] = ram<float>((size_t) kW * MR * 4); m.ramD[p] = ramD_[p][t]; m.ramC[p] = ramC_[p][t]; m.ramR[p] = ramR_[p][t];
         }
         m.h = box(t, (size_t) kW * 4 * S); m.hm = box(t, (size_t) kW * 4 * S); m.egk = box(t, (size_t) kW * 5 * S); m.tap = box(t, (size_t) 3 * kW * S); m.cst = box(t, (size_t) 4 * 16 * 2 * HDIM);
         for (int p = 0; p < 2; ++p) { m.boxI[p] = (uint32_t*) peer(t, (size_t) kW * IXH * 64); m.boxH[p] = (uint32_t*) peer(t, (size_t) 4 * NT * kW * 512); m.sel[p] = (uint32_t*) peer(t, (size_t) kW * TOPK); m.hist[p] = ubox(t, 4 * kW * 1024); m.cnt[p] = ubox(t, 16); m.here[p] = ubox(t, 16); for (uint32_t* z : {m.hist[p], m.cnt[p], m.here[p]}) CK(cudaMemset(z, 0, z == m.hist[p] ? 4 * kW * 1024 * 4 : 64)); }
@@ -138,9 +138,9 @@ Engine::Engine(const Options& o) : o_(o) {
     for (int i = 0; i < 32; ++i) { f_plain_[i] = 1.0f / std::pow(10000.0f, (float) (2 * i) / 64.0f); const float f = 1.0f / std::pow(160000.0f, (float) (2 * i) / 64.0f);
         auto cd = [](double r) { return 64 * std::log(65536 / (r * 2 * M_PI)) / (2 * std::log(160000.0)); }; const double lo = std::max(std::floor(cd(32)), 0.0), hi = std::min(std::ceil(cd(1)), 63.0); const float ramp = std::clamp(((float) i - (float) lo) / (float) std::max(hi - lo, 1e-3), 0.f, 1.f), sm = 1 - ramp; f_comp_[i] = f / 16 * (1 - sm) + f * sm; }
     if (o.remember_gib > 0) { keep_bytes = (size_t) (o.remember_gib * 1073741824.0); void* p; CK(cudaHostAlloc(&p, keep_bytes, cudaHostAllocPortable)); keep = (uint8_t*) p; }      // (before the experts fill the RAM: page-locking then takes minutes)
-    eng_ = std::make_unique<Engram>(pack); cache_ = std::make_unique<Cache>(*this, o);
+    eng_ = std::make_unique<Engram>(pack); if (o.crew > 0) crew_ = std::make_unique<Crew>(o.crew); cache_ = std::make_unique<Cache>(*this, o);
 }
-Engine::~Engine() { cache_.reset(); }
+Engine::~Engine() { crew_.reset(); cache_.reset(); }
 std::vector<float> Engine::peek(int r, const float* p, size_t n) { std::vector<float> v(n); CK(cudaSetDevice(card_[r].dev)); CK(cudaMemcpy(v.data(), p, n * 4, cudaMemcpyDeviceToHost)); return v; }
 
 void Engine::profile(bool on) {
@@ -160,11 +160,19 @@ void Engine::give_up(const char* where, int l) {
         for (int p : {par, par ^ 1}) info("rank %d, mailboxes %d, empty words by source and token: A%s | B%s | D%s | x1%s | q%s | sc%s | xo%s | z%s | cA%s cF%s rdy%s | C%s", t, p, miss(m.boxA[p], 1820, MA, 32).c_str(), miss(m.boxB[p], S, S, 32).c_str(), miss(m.boxD[p], S, S, 32).c_str(), miss(m.x1[p], (size_t) kUS * kUnitWords, 0, 1).c_str(), miss(m.q[p], 4096, 4096, 8).c_str(), miss(m.sc[p], (size_t) kGroups * 128, (size_t) kGroups * 128, 8).c_str(), miss(m.xo[p], (size_t) 256 * kUnitWords, 0, 1).c_str(), miss(m.z[p], (size_t) 64 * kUnitWords, 0, 1).c_str(), miss(m.cA[p], 24, 32, 8).c_str(), miss(m.cF[p], 24, 32, 8).c_str(), miss(m.rdy[p], 1, 1, 16).c_str(), miss(m.boxC[p], (size_t) kUD * kUnitWords, 0, 1).c_str()); }
     if (l > 0) for (int r = 0; r < NG; ++r) {      // the last layer's activations: empty words of every pair, and of the shared expert's units
         Card& c = card_[r]; const int p = (l - 1) & 1, u = (r < NT ? RT : RX) / 32; const uint32_t *ar = r < NT ? c.m.ar[p] : c.ha[p], *as = r < NT ? c.m.as_[p] : c.hs[p]; std::string s; std::vector<uint32_t> v((size_t) 6 * kW * u * 16); CK(cudaSetDevice(c.dev)); CK(cudaMemcpyAsync(v.data(), ar, v.size() * 4, cudaMemcpyDeviceToHost, c.down)); CK(cudaStreamSynchronize(c.down));
-        const int np = (int) plan_[(size_t) (l - 1) * kPlan].b; for (int k = 0; k < np; ++k) { int n = 0; std::string w; for (int i = 0; i < u * 16; ++i) if (v[(size_t) (k * u * 16 + i)] == kEmpty) { ++n; if (n < 6) w += "," + std::to_string(i); } s += " " + std::to_string(n) + (n ? "(" + w.substr(1) + ")" : ""); }
+        const PlanRec& q0 = plan_[(size_t) (l - 1) * kPlan]; const int np = (int) (r < NT ? q0.b >> 8 & 255u : q0.b & 255u); for (int k = 0; k < np; ++k) { int n = 0; std::string w; for (int i = 0; i < u * 16; ++i) if (v[(size_t) (k * u * 16 + i)] == kEmpty) { ++n; if (n < 6) w += "," + std::to_string(i); } s += " " + std::to_string(n) + (n ? "(" + w.substr(1) + ")" : ""); }
         const int f = (r < NT ? FT : FX) / 32; v.resize((size_t) f * kUnitWords); if (f) { CK(cudaMemcpyAsync(v.data(), as, v.size() * 4, cudaMemcpyDeviceToHost, c.down)); CK(cudaStreamSynchronize(c.down)); s += " | shared:"; for (int k = 0; k < f; ++k) for (int w = 0; w < 2; ++w) { int n = 0; for (int i = 0; i < 16; ++i) n += v[(size_t) (k * kUnitWords + w * 16 + i)] == kEmpty; s += (w ? "/" : " ") + std::to_string(n); } } info("rank %d, activations missing by pair:%s", r, s.c_str()); }
     *(volatile uint32_t*) abort_ = 1; std::this_thread::sleep_for(std::chrono::milliseconds(300));
     for (int r = 0; r < NG; ++r) { std::string o; for (int b = 0; b < 40; ++b) { char c[16]; std::snprintf(c, sizeof c, " %x", ((volatile uint32_t*) fail_)[1 + r * 40 + b]); o += c; } info("rank %d, stages by core:%s", r, o.c_str()); }
     die("no answer while waiting for %s of layer %d", where, l);
+}
+// tests: the CPU's part of a layer against plain arithmetic with the weights as they are on disk
+template <class Ex, class Pair> static void check_part(const Pack& pack, int l, int W, const Ex* ex, int ne, const Pair* pr, const uint32_t* const x[NT], float* const o[NT], const float* rs, float kf) {
+    static int told = 0; std::vector<std::vector<float>> in((size_t) W, std::vector<float>(D)), got((size_t) W, std::vector<float>(D)); for (int w = 0; w < W; ++w) for (int i = 0; i < D; ++i) { const uint16_t* h = (const uint16_t*) (x[i / S] + (size_t) (i % S / 32) * 16 * kW + w * 16); in[(size_t) w][(size_t) i] = _cvtsh_ss(h[unit_place(i % 32)]) / kf; got[(size_t) w][(size_t) i] = o[i / S][(size_t) w * S + i % S]; }
+    std::vector<std::vector<double>> y((size_t) W, std::vector<double>(D, 0.)); static const float V[8] = {0, .5f, 1, 1.5f, 2, 3, 4, 6}; auto val = [&](const std::vector<uint8_t>& m, int C, int i, int j) { const uint8_t* q = &m[((size_t) i * (C / 32) + j / 32) * 17]; const int k = j % 32, c = k < 16 ? q[1 + k] & 15 : q[1 + k - 16] >> 4; return (c & 8 ? -1.f : 1.f) * V[c & 7] * std::ldexp(1.f, q[0] - 127); };
+    for (int e = 0; e < ne; ++e) if (ex[e].p.cpu) { const std::string P = Engine::prefix(l) + "ffn.experts." + std::to_string(pr[ex[e].i0].e) + ".w"; std::vector<uint8_t> w1 = pack.read(P + "1.weight"), w2 = pack.read(P + "2.weight"), w3 = pack.read(P + "3.weight");
+        for (int i = ex[e].i0; i < ex[e].i1; ++i) { const int w = pr[i].w; std::vector<double> a(NT * RT); parallel(NT * RT, 12, [&](int r) { double g = 0, u = 0; for (int j = 0; j < D; ++j) { g += (double) val(w1, D, r, j) * in[(size_t) w][(size_t) j]; u += (double) val(w3, D, r, j) * in[(size_t) w][(size_t) j]; } g = std::min(g * rs[w], 10.); u = std::clamp(u * rs[w], -10., 10.); a[(size_t) r] = g / (1 + std::exp(-g)) * u * pr[i].g; }); parallel(D, 12, [&](int d) { double s = 0; for (int r = 0; r < NT * RT; ++r) s += val(w2, FF, d, r) * a[(size_t) r]; y[(size_t) w][(size_t) d] += s; }); } }
+    for (int w = 0; w < W; ++w) { double d = 0, q = 0; for (int i = 0; i < D; ++i) { d += (got[(size_t) w][(size_t) i] - y[(size_t) w][(size_t) i]) * (got[(size_t) w][(size_t) i] - y[(size_t) w][(size_t) i]); q += y[(size_t) w][(size_t) i] * y[(size_t) w][(size_t) i]; } if (++told < 400) std::printf("crew: layer %d token %d of %d: error %.1e of %.1e\n", l, w, W, std::sqrt(d), std::sqrt(q)); }
 }
 // one layer's routing: the four cards' partial sums, the picks, and the plan every card reads
 void Engine::conduct(int l, int W, uint32_t tag, WindowStats& st) {
@@ -185,14 +193,21 @@ void Engine::conduct(int l, int W, uint32_t tag, WindowStats& st) {
     struct Pair { int e, w; float g; } pr[kW * NP]; int n = 0;
     for (int w = 0; w < W; ++w) { const Pick p = route(lg[w], bias_[l].data(), ne_, np_); for (int i = 0; i < np_; ++i) pr[n++] = {p.e[i], w, p.w[i]}; }
     if (W > 1) std::sort(pr, pr + n, [](const Pair& a, const Pair& b) { return a.e != b.e ? a.e < b.e : a.w < b.w; });
-    struct Ex { int i0, i1; Cache::Place p; } ex[kW * NP]; int ne = 0; for (int i = 0; i < n;) { int j = i + 1; while (j < n && pr[j].e == pr[i].e) ++j; ex[ne++] = {i, j, cache_->want(l, pr[i].e)}; i = j; }
+    struct Ex { int i0, i1; Cache::Place p; } ex[kW * NP]; int ne = 0, nc = 0; for (int i = 0; i < n;) { int j = i + 1; while (j < n && pr[j].e == pr[i].e) ++j; ex[ne] = {i, j, cache_->want(l, pr[i].e, j - i, crew_ && nc < Crew::kMost && !(dbg_ & 64u))}; nc += ex[ne++].p.cpu; i = j; }
     cache_->flush(); PlanRec* out = plan_ + (size_t) l * kPlan; const uint32_t tg = tag + (uint32_t) l; int x = 0, k = 0; float wt[6 * kW];
     auto store = [&](int at, uint32_t a, uint32_t b) { _mm_store_si128((__m128i*) (out + at), _mm_setr_epi32((int) tg, (int) a, (int) b, (int) plan_check(tg, a, b))); }; auto bits = [](float f) { uint32_t u; std::memcpy(&u, &f, 4); return u; };
-    std::memset(wt, 0, sizeof wt); for (int late = 0; late < 2; ++late) for (int e = 0; e < ne; ++e) if (ex[e].p.wait == (late != 0)) { uint32_t mask = 0; const int first = k; for (int i = ex[e].i0; i < ex[e].i1; ++i, ++k) { mask |= 1u << pr[i].w; wt[k] = pr[i].g; } store(1 + x++, (uint32_t) ex[e].p.slot | (late ? 1u << 15 : 0u) | (2 * ex[e].p.gen) << 16, (uint32_t) first << 8 | mask); }
+    std::memset(wt, 0, sizeof wt); int k3 = 0; for (int late = 0; late < 3; ++late) for (int e = 0; e < ne; ++e) if ((ex[e].p.cpu ? 2 : ex[e].p.wait ? 1 : 0) == late) {      // those of the CPU last
+        if (late < 2) k3 += ex[e].i1 - ex[e].i0;
+        uint32_t mask = 0; const int first = k; for (int i = ex[e].i0; i < ex[e].i1; ++i, ++k) { mask |= 1u << pr[i].w; wt[k] = pr[i].g; } store(1 + x++, (uint32_t) ex[e].p.slot | (late ? 1u << 15 : 0u) | (2 * ex[e].p.gen) << 16, (uint32_t) first << 8 | mask); }
     for (; x < 6 * W; ++x) store(1 + x, 0, 0);
     for (int i = 0; i < 3 * W; ++i) store(1 + 6 * W + i, bits(wt[2 * i]), bits(wt[2 * i + 1]));
     for (int i = 0; i < W; i += 2) store(1 + 9 * W + i / 2, bits(rs[i]), bits(i + 1 < W ? rs[i + 1] : 0.f));
-    store(0, (uint32_t) ne, (uint32_t) n);
+    store(0, (uint32_t) ne | (uint32_t) (ne - nc) << 8 | (nc ? 1u << 16 : 0u), (uint32_t) n | (uint32_t) k3 << 8);
+    if (nc) {      // the CPU's part: the trunk cards' rows of the experts they have no time to fetch
+        Crew::Expert c[Crew::kMost]; int q = 0; for (int e = 0; e < ne; ++e) if (ex[e].p.cpu) { Crew::Expert& y = c[q++]; y.mask = 0; for (int i = ex[e].i0; i < ex[e].i1; ++i) { y.mask |= 1u << pr[i].w; y.g[pr[i].w] = pr[i].g; } cache_->trunk_part(l * NE + pr[ex[e].i0].e, y.part); }
+        const uint32_t* x[NT]; float* o[NT]; for (int t = 0; t < NT; ++t) { x[t] = ramC_[par][t]; o[t] = ramD_[par][t] + (size_t) NX * kW * S; } crew_->start(c, nc, W, x, std::ldexp(1.f, l < NL ? kScaleF[l] : kScaleD), rs, o); st.cpu += nc;
+        if (dbg_ & 32u) { static float* hold[NT] = {}; for (float*& h : hold) if (!h) h = (float*) aligned_alloc(64, (size_t) kW * S * 4); static uint32_t* xs[NT] = {}; for (uint32_t*& h : xs) if (!h) h = (uint32_t*) aligned_alloc(64, (size_t) kUS * kUnitWords * 4); crew_->wait(); crew_->start(c, nc, W, x, std::ldexp(1.f, l < NL ? kScaleF[l] : kScaleD), rs, hold); for (int t = 0; t < NT; ++t) std::memcpy(xs[t], x[t], (size_t) kUS * kUnitWords * 4); crew_->wait(); check_part(pack, l, W, ex, ne, pr, xs, hold, rs, std::ldexp(1.f, l < NL ? kScaleF[l] : kScaleD)); }
+    }
     st.at[l][0] = ta; st.at[l][1] = tb; st.at[l][2] = now_us(); st.t_in += tb - ta; st.t_plan += now_us() - tb;
     st.distinct += ne; for (int x = 0; x < ne; ++x) st.misses += ex[x].p.miss;
     if (guess) cache_->guess(l + 1, W, gs, bias_[l + 1].data()); else cache_->step();
@@ -214,9 +229,9 @@ WindowStats Engine::window(const int32_t* tok, int W, int64_t pos, const float**
     HelperWindow h{}; h.flip = flip_; h.W = W; h.Wp = prevW_; h.l0 = l0; h.l1 = l1; h.tag = tag_; h.plan = plan_; h.abort_ = abort_; h.fail = fail_; h.slot = slice_bytes(RX); 
     if (l1 > l0) for (int x = NT; x < NG; ++x) { Card& c = card_[x]; h.ev = tr ? c.ev : nullptr; h.ping = (uint32_t*) c.ping; h.me = x; h.pool = c.pool; h.ready = c.ready; for (int p = 0; p < 2; ++p) { for (int t = 0; t < NT; ++t) { h.ramC[p][t] = ramC_[p][t]; h.ramD[p][t] = ramD_[p][t] + (size_t) (x - NT) * kW * S; } h.x[p] = c.hx[p]; h.ar[p] = c.ha[p]; h.as_[p] = c.hs[p]; h.planv[p] = c.hp[p]; } h.L = c.X; h.kf = c.kf; h.dbg = dbg_; h.prof = prof_ ? c.prof : nullptr; CK(cudaSetDevice(c.dev)); launch_helper(h, c.blocks, c.run); }
     st.t_layer[0] = now_us() - t0;
-    if (!drafts) cache_->quiet(false);
+    if (!drafts) cache_->quiet(false); if (crew_) crew_->rest(false);
     for (int l = l0; l < l1; ++l) { conduct(l, W, tag_, st); st.t_layer[l + 1] = now_us() - t0; }
-    if (!drafts) cache_->quiet(true);
+    if (!drafts) cache_->quiet(true); if (crew_) crew_->wait();      // (its last part may be for nobody: a window without logits)
     for (int r = 0; r < NG; ++r) { CK(cudaSetDevice(card_[r].dev)); cudaError_t e; const double s = now_us(); while ((e = cudaStreamQuery(card_[r].run)) == cudaErrorNotReady) { _mm_pause(); if (now_us() - s > 2e7) give_up("the end", l1); } CK(e); }
     st.us = now_us() - t0;
     if (tr) {      // every event on the CPU's clock: the round trip with the least delay sets a card's offset

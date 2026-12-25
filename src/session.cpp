@@ -69,7 +69,7 @@ bool Session::prompt(const std::vector<int32_t>& ids, const std::function<bool(i
         read_ = p; if (progress && !progress(p, n)) return false;
     }
     if (images_ && n >= 64) if (points_.empty() || points_.back().pos < (n & ~1) - 8) if (const int i = take_image(); i >= 0) { e_.image(image_at(i), true); add_point(n & ~1, i); }
-    stats.prompt_us = now_us() - t0; return true;
+    if (e_.crew()) e_.crew()->rest(true); stats.prompt_us = now_us() - t0; return true;
 }
 int32_t Session::sample(const float* lg, const Sampling& p, std::mt19937_64& rng) {
     if (think_ == 0) return p.think_end;
@@ -108,6 +108,6 @@ int32_t Session::generate(int max_new, const Sampling& p, const std::function<bo
         for (int i = 0;; ++i) { mx_ = &mx[i]; row = lg + (size_t) i * VOCAB; next = sample(row, p, rng); if (i == k || next != d[i]) break; if (stops(next)) { end = next; over = true; break; } took(next); ++S.accepted; ids_.push_back(next); ++fresh_; if (!emit(next, row)) { end = -2; over = true; break; } if (S.tokens >= max_new) { over = true; break; } }
         mx_ = nullptr; if (over) break; cur = next;
     }
-    S.gen_us = now_us() - t0; return end;
+    if (e_.crew()) e_.crew()->rest(true); S.gen_us = now_us() - t0; return end;
 }
 }  // namespace octo

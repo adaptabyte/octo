@@ -146,7 +146,7 @@ struct Trunk : Common {
     }
     DEV void leftovers() {     // what the window before left behind where no stage of this one's first layers empties it
         const int p = par_of(a.l0), q = p ^ 1; clear(m.boxC[p], kUD * kUnitWords); clear(m.boxT[p], NT * kW * MT);
-        if (a.Wl) { clear(m.boxD[q], NT * kW * S); clear(m.ramD[q], NX * kW * S); }   // a window without logits leaves its last experts' sums
+        if (a.Wl) { clear(m.boxD[q], NT * kW * S); clear(m.ramD[q], (NX + 1) * kW * S); }   // a window without logits leaves its last experts' sums
         clear(m.boxG[0], NT * kW * MGT); clear(m.boxG[1], NT * kW * MGT); clear(m.egr[0], 192 * kUnitWords); clear(m.egr[1], 192 * kUnitWords); clear(m.aggG[0], kW * kUS * 32); clear(m.aggG[1], kW * kUS * 32);
         clear(m.cA[q], kW * 32); clear(m.cF[q], kW * 32); clear(m.rdy[q], 2 * kW);      // (the first layer empties them for its own tokens only)
         if (a.ctx_left) { clear(m.tx, 3 * kUS * kUnitWords); clear(m.cx, kUS * kUnitWords); clear(m.boxK, NT * kW * ND * HDIM); clear(m.rdyK, ND * kW); }
@@ -170,10 +170,10 @@ struct Trunk : Common {
         const int u = it % kUS, w = it / kUS, d = u * 32 + lane; const LayerT& L = a.L[l < a.l1 ? l : a.l0]; const size_t hs = (size_t) w * 4 * S + d; float h[4], pre[4] = {1, 0, 0, 0};
         if (l == a.l0) { const float e = wait1(env, a.ramE + (size_t) w * D + a.me * S + d, 0x100); for (int c = 0; c < 4; ++c) h[c] = e; }
         else {
-            float v[8]; float *pv = m.boxD[pl] + (size_t) w * S + d, *px = m.ramD[pl] + (size_t) w * S + d; uint32_t n = 0;
-            for (;;) { bool miss = false; for (int k = 0; k < 4; ++k) { v[k] = ldv1(pv + (size_t) k * kW * S); v[4 + k] = ldv1(px + (size_t) k * kW * S); } for (int k = 0; k < 8; ++k) miss = miss || empty(v[k]); if (!miss) break; if (env.dead || stuck(env, n, 0x120 + l)) { for (int k = 0; k < 8; ++k) v[k] = 0; break; } }
-            for (int k = 0; k < 4; ++k) { st1(pv + (size_t) k * kW * S, none()); st1(px + (size_t) k * kW * S, none()); }
-            mix(m.cF[pl] + w * 32, ((v[0] + v[1]) + (v[2] + v[3])) + ((v[4] + v[5]) + (v[6] + v[7])), m.hm + hs, h, pre, 0x110 + l);
+            const bool cpu = pr[0].a >> 16 & 1u; float v[8], c = 0; float *pv = m.boxD[pl] + (size_t) w * S + d, *px = m.ramD[pl] + (size_t) w * S + d; uint32_t n = 0;      // (the plan of the layer before still lies in shared memory)
+            for (;;) { bool miss = false; for (int k = 0; k < 4; ++k) { v[k] = ldv1(pv + (size_t) k * kW * S); v[4 + k] = ldv1(px + (size_t) k * kW * S); } if (cpu) c = ldv1(px + (size_t) NX * kW * S); for (int k = 0; k < 8; ++k) miss = miss || empty(v[k]); if (!(miss || empty(c))) break; if (env.dead || stuck(env, n, 0x120 + l)) { for (int k = 0; k < 8; ++k) v[k] = 0; c = 0; break; } }
+            for (int k = 0; k < 4; ++k) { st1(pv + (size_t) k * kW * S, none()); st1(px + (size_t) k * kW * S, none()); } if (cpu) st1(px + (size_t) NX * kW * S, none());
+            mix(m.cF[pl] + w * 32, ((v[0] + v[1]) + (v[2] + v[3])) + ((v[4] + v[5]) + (v[6] + v[7])) + c, m.hm + hs, h, pre, 0x110 + l);
         }
         if (l < a.l1 && L.eng >= 0) engram_gate(l, u, w, d, h);
         const float x = pre[0] * h[0] + pre[1] * h[1] + pre[2] * h[2] + pre[3] * h[3];

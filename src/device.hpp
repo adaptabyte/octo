@@ -8,7 +8,7 @@
 //   B  trunk -> trunk    partial attention outputs, each owner's 1280 dimensions               [4 src][kW][S] FP32
 //   C  trunk -> all      the experts' input, each owner's 40 of its 160 units, through RAM to every card              units
 //   T  trunk -> trunk    partial sums over it for the mixing coefficients                      [4 src][kW][32] FP32
-//   D  all   -> trunk    partial expert outputs, each owner's 1280 dimensions                  [4 src][kW][S] FP32 in VRAM, the helpers' in RAM
+//   D  all   -> trunk    partial expert outputs, each owner's 1280 dimensions                  [4 src][kW][S] FP32 in VRAM; in RAM [5][kW][S] the helpers' and the CPU's
 //   R  trunk -> CPU      partial router sums: this layer's and the next layer's guess          [4 src][kW][MR] in RAM
 //   I  trunk -> trunk    index queries, FP4 values                                             [kW][32 heads][128] FP16
 //   H  trunk -> trunk    histograms of the positions' scores                                   [2 uses][2 rounds][4 src][kW][1024] 16 bits
@@ -45,7 +45,8 @@ struct LayerT {              // one layer's weights on a trunk card, tiles of 16
 };
 struct LayerX { const uint8_t *sgu, *sgu_s, *sd, *sd_s; };     // a helper's rows of the shared expert
 // a plan: records of four words, a tag, two of payload and a check over them: a card may read a record while the CPU writes it and get half of it.
-// [0] experts, pairs;  [1 + x], x < 6 W: the slot (bit 15: wait for it) with twice its generation << 16, the first pair << 8 | the tokens that use it;
+// [0] experts | those of them the trunk cards compute << 8 | 1 << 16 when the CPU has a part, pairs | the trunk cards' << 8 (what only the helpers and the CPU
+// compute comes last);  [1 + x], x < 6 W: the slot (bit 15: wait for it) with twice its generation << 16, the first pair << 8 | the tokens that use it;
 // [1 + 6 W + k]: two pairs' weights;  [1 + 9 W + k]: two tokens' 1 / rms of the experts' input.  All records are written, so that all are read at once.
 struct PlanRec { uint32_t tag, a, b, check; };
 HD_ constexpr uint32_t plan_check(uint32_t tag, uint32_t a, uint32_t b) { return (tag * 0x9E3779B1u ^ (a + 0x7F4A7C15u) * 0x85EBCA77u) + (b ^ b >> 15) * 0xC2B2AE3Du; }

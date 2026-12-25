@@ -24,10 +24,12 @@ constexpr int kReal = NL * NE + ND * NED;
 class Cache {
 public:
     void settle();                                                                              // waits until nothing is on its way
-    struct Place { int slot; uint32_t gen; bool wait, miss; };
+    struct Place { int slot; uint32_t gen; bool wait, miss, cpu = false; };      // cpu: the trunk cards' part of it is the CPU's to compute
     Cache(Engine& e, const Options& o); ~Cache();
-    void begin() { ++step_; } void step(); void end();                                                       // around a window
-    Place want(int l, int e);
+    void begin() { ++step_; } void step() { ++step_; } void end();                                                       // around a window
+    Place want(int l, int e, int tokens = 1, bool cpu = false);                                  // cpu: the CPU may take a part
+    void trunk_part(int id, const uint8_t* (&part)[NT]) const { for (int g = 0; g < NT; ++g) part[g] = ram(g, rslot_[0][(size_t) id]); }
+    double bus_us = 230, cpu_us[kW + 1] = {0, 170, 190, 220, 250, 290, 330, 370, 410};           // how long the trunk cards' part of an expert takes on their buses, and on the CPU for so many tokens
     void guess(int l, int W, const float (*logits)[NE], const float* bias);
     void quiet(bool on);                                                                        // on: no load can come for a while, so copies back to RAM may use the bus
     void flush();                                                                               // hands what want / guess queued to the copying threads
@@ -37,20 +39,21 @@ public:
     void report(const PlanRec* plan);                                                           // after a hang: what each card has of a plan's experts
     std::string stats();                                                                        // since the last call
     int verify();                                                                               // tests: every part of every expert, in VRAM and in RAM, against the pack; -> how many are wrong
-    int64_t loads = 0, guesses = 0, guess_hits = 0, stalls = 0, backs = 0, saves = 0, disk = 0;
-    std::FILE* picks = nullptr;                                                                 // tests: every expert wanted, 0xffffffff after a layer, 0xfffffffe after a window
+    int64_t loads = 0, guesses = 0, guess_hits = 0, stalls = 0, backs = 0, saves = 0, disk = 0, cpu_parts = 0, late_parts = 0;
     // guesses: the first `guess_ranks` of each token's expected picks, while fewer than `guess_queue` loads are on their way
     int guess_ranks = 6, guess_queue = 2; bool pin_drafter = true;
     void watch(bool on);                                                                        // tests: measures how long loads take from here on; stats() tells
 private:
     friend class Reader;
+    bool whole(int id) const { const int s = vslot_[(size_t) id]; return s >= 0 && !half_[(size_t) s]; }      // in VRAM on all cards
     void in_ram(int id);                                                                        // an expert that is not in VRAM: RAM has it (tests read it from disk now)
-    struct Copy { int slot, ram[2], save; uint32_t gen; uint64_t seq; };      // ram: the place of the trunk cards' part, of the helpers'; save: where the helpers put what lies in the slot first (-1: nowhere)
+    struct Copy { int slot, ram[2], save; uint32_t gen; uint64_t seq; int who = 3; };      // who: bit 0 the trunk cards, bit 1 the helpers
+         // ram: the place of the trunk cards' part, of the helpers'; save: where the helpers put what lies in the slot first (-1: nowhere)
     struct Lane { std::thread th; std::atomic<uint64_t> up{0}, back{0}, taken{0}; };      // taken: orders the lane has read
-    void lane(int g); void order(const Copy& c); void load_all(); void read_expert(int id, int rt, int rh); int victim(); void bring(int id); void link(int s); void unlink(int s); void place(int s); void tidy(); void harvest(); int trunk_place(); int helper_place(); bool clean(int s) const { const int id = owner_[(size_t) s]; return id < 0 || rslot_[0][(size_t) id] >= 0; } static int kind(int g) { return g < NT ? 0 : 1; } bool landed(uint64_t seq) const;
+    void lane(int g); void order(const Copy& c); void load_all(); void read_expert(int id, int rt, int rh); int victim(); void bring(int id, int who = 3); void link(int s); void unlink(int s); void place(int s); void tidy(); void harvest(); int trunk_place(); int helper_place(); bool clean(int s) const { const int id = owner_[(size_t) s]; return id < 0 || rslot_[0][(size_t) id] >= 0; } static int kind(int g) { return g < NT ? 0 : 1; } bool landed(uint64_t seq) const;
     uint8_t* ram(int g, int r) const { return ram_[g] + (size_t) r * slice_bytes(rows_of(g)); }
     Engine& e_; bool lazy_; std::atomic<bool> stop_{false}, quiet_{true};
-    std::vector<int> vslot_, rslot_[2], owner_; std::vector<uint32_t> gen_; std::vector<uint64_t> used_, seq_; std::vector<uint8_t> guessed_, going_; uint64_t step_ = 1, seqno_ = 0, backno_ = 0, backed_ = 0;     // going_: the trunk cards' part of a slot is on its way to RAM
+    std::vector<int> vslot_, rslot_[2], owner_; std::vector<uint32_t> gen_; std::vector<uint64_t> used_, seq_; std::vector<uint8_t> guessed_, going_, half_; double cpu_end_ = 0, bus_end_ = 0; uint64_t step_ = 1, seqno_ = 0, backno_ = 0, backed_ = 0;     // going_: the trunk cards' part of a slot is on its way to RAM
     std::vector<int> prev_, next_, rfree_[2]; std::vector<uint8_t> in_; int head_[2], tail_[2]; std::vector<uint32_t> uses_; uint64_t windows_ = 0; /* the lists: slots in the order of their last use, [1] those whose expert lies in RAM too, [0] the others; uses_: how often an expert was picked, halved now and then */ uint8_t* ram_[NG] = {}; int ram_slots_[2] = {}; std::deque<int> twice_;      // twice_: experts loaded, the oldest first: their helpers' part may still have its place in RAM
    
     std::thread eye_; std::atomic<bool> watching_{false}; std::vector<double> sent_, land_; double took_[NG + 1] = {}; int64_t seen_ = 0;

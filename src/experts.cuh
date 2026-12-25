@@ -31,7 +31,9 @@ template <int R, int F> struct Experts {
         if (!ah || ah->k >= 3) return; const uint32_t now = (uint32_t) clock64(); if ((int32_t) (now - ah->due) < 0) return; ah->due = now + kPace;
         const uint32_t o = ah->at + lane * 128; if (o < ah->n[ah->k]) prefetch(ah->p[ah->k] + o); ah->at += 4096; if (ah->at >= ah->n[ah->k]) { ++ah->k; ah->at = 0; }
     }
-    DEV int experts() const { return (int) pr[0].a; }
+    static constexpr bool kTrunk = R == RT;      // (the CPU may take the trunk cards' part of an expert that is not here yet: then only the helpers have it in their list)
+    DEV int experts() const { return (int) (kTrunk ? pr[0].a >> 8 & 255u : pr[0].a & 255u); }
+    DEV int pairs() const { return (int) (kTrunk ? pr[0].b >> 8 & 255u : pr[0].b & 255u); }
     DEV const uint8_t* expert(int i) const { return io.pool + (size_t) (pr[1 + i].a & 0x7fffu) * io.slot; }
     DEV bool late(int i) const { return pr[1 + i].a >> 15 & 1u; }
     // an expert still on its way: one thread of a block looks for the mark now and then (a core full of threads asking for one word starves the copy engine).
@@ -77,7 +79,7 @@ template <int R, int F> struct Experts {
     }
     // the outputs: tile rows of 16 dimensions, three at a time, over all activations.  out(first dimension of four, token, sums)
     template <class Out> DEV void down(Out&& out, uint32_t what) {
-        const int ne = experts(), np = (int) pr[0].b, r0 = lo(D / 16, b, nb), r1 = lo(D / 16, b + 1, nb), g = lane >> 2, j = lane & 3; constexpr int kA = R / 32 * 16, ys = 256;
+        const int ne = experts(), np = pairs(), r0 = lo(D / 16, b, nb), r1 = lo(D / 16, b + 1, nb), g = lane >> 2, j = lane & 3; constexpr int kA = R / 32 * 16, ys = 256;
         float *part = sh, *y = sh + 6144; uint32_t *sa = reinterpret_cast<uint32_t*>(y + kW * ys), *ss = sa + 6 * kW * kA;
         for (int i = t; i < np * kA / 4; i += kN) *reinterpret_cast<uint4*>(sa + 4 * i) = wait4u(env, io.ar + 4 * i, what);
         if constexpr (F > 0) for (int i = t; i < F / 32 * kW * 4; i += kN) { const int w = (i >> 2) & (kW - 1); *reinterpret_cast<uint4*>(ss + 4 * i) = w < W ? wait4u(env, io.as_ + 4 * i, what) : make_uint4(0, 0, 0, 0); }

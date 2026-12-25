@@ -129,7 +129,7 @@ void Reader::second_half(int l, int n) {
 }
 void Reader::upload(int x, const Group& g) {
     Card& c = c_[x]; Cache& k = *e_.cache_; const size_t a = slice_bytes(RX), b = slice_bytes(RT), s = (size_t) g.slot; if (c.once[s]) await(c.up, c.done[s]); c.once[s] = 1;
-    for (int i = 0; i < g.n; ++i) { uint8_t* d = c.stage + ((size_t) g.slot * kGroup + (size_t) i) * (a + b); CK(cudaMemcpyAsync(d, k.ram(x, k.rslot_[1][(size_t) g.id[i]]), a, cudaMemcpyHostToDevice, c.up)); CK(cudaMemcpyAsync(d + a, k.ram(x - NT, k.rslot_[0][(size_t) g.id[i]]), b, cudaMemcpyHostToDevice, c.up)); }
+    for (int i = 0; i < g.n; ++i) { uint8_t* d = c.stage + ((size_t) g.slot * kGroup + (size_t) i) * (a + b); if (k.vslot_[(size_t) g.id[i]] < 0) CK(cudaMemcpyAsync(d, k.ram(x, k.rslot_[1][(size_t) g.id[i]]), a, cudaMemcpyHostToDevice, c.up)); CK(cudaMemcpyAsync(d + a, k.ram(x - NT, k.rslot_[0][(size_t) g.id[i]]), b, cudaMemcpyHostToDevice, c.up)); }
     CK(cudaEventRecord(c.loaded[s], c.up));
 }
 // a helper's part of a layer: what lies in VRAM and its rows of the shared expert, then the others as they come in
@@ -141,7 +141,8 @@ void Reader::helper(int x, int l, int n) {
     auto add = [&](const uint8_t* w, int first, int cnt, int kind) { for (int i = 0; i < cnt; i += 64) J[nj++] = {w, first + i, std::min(64, cnt - i), kind, 0}; };
     auto go = [&](int from) { if (nj > from) { a.jobs = J + from; bx_experts(a, nj - from, c.run); } };
     if (n > 0) { add(nullptr, n * NP, n, 2); for (int e : hits_) add(C.pool + (size_t) e_.cache_->vslot_[(size_t) (base + e)] * slice_bytes(RX), first_[(size_t) e], count_[(size_t) e], 0); go(0); }
-    auto run = [&](const Group& g) { await(c.run, c.loaded[(size_t) g.slot]); const int from = nj; for (int i = 0; i < g.n; ++i) { const int e = g.id[i] - base, cnt = count_[(size_t) e]; const uint8_t* d = c.stage + ((size_t) g.slot * kGroup + (size_t) i) * (slice_bytes(RX) + slice_bytes(RT)); add(d, first_[(size_t) e], cnt, 0); add(d + slice_bytes(RX), first_[(size_t) e], cnt, 1); } go(from); CK(cudaEventRecord(c.done[(size_t) g.slot], c.run)); };
+    auto run = [&](const Group& g) { await(c.run, c.loaded[(size_t) g.slot]); const int from = nj; for (int i = 0; i < g.n; ++i) { const int e = g.id[i] - base, cnt = count_[(size_t) e]; const uint8_t* d = c.stage + ((size_t) g.slot * kGroup + (size_t) i) * (slice_bytes(RX) + slice_bytes(RT)); const int s = e_.cache_->vslot_[(size_t) g.id[i]]; add(s < 0 ? d : C.pool + (size_t) s * slice_bytes(RX), first_[(size_t) e], cnt, 0);      // (of some only the trunk cards' part is missing)
+            add(d + slice_bytes(RX), first_[(size_t) e], cnt, 1); } go(from); CK(cudaEventRecord(c.done[(size_t) g.slot], c.run)); };
     for (const Group& g : ready_) run(g);
     for (const Group& g : fresh_) { upload(x, g); run(g); }
     if (n > 0) { bx_pack({c.y, D, n, kUS, NT, c.po}, c.run); for (int k = 0; k < NT; ++k) { const int q = (x + k) % NT; eD_[x][q] = post(x, ramD_[x] + (size_t) q * packed(n, kUS), c.po + (size_t) q * packed(n, kUS), packed(n, kUS)); } }
@@ -157,12 +158,12 @@ void Reader::experts(int l, int n, bool ahead) {
     for (int w = 0; w < n; ++w) for (int i = 0; i < NP; ++i) pairs_[at[(size_t) p[(size_t) w].e[i]]++] = {w, p[(size_t) w].w[i], rs[(size_t) w], 0}; for (int w = 0; w < n; ++w) pairs_[(size_t) n * NP + w] = {w, 1.f, rs[(size_t) w], 0};
     // which experts lie in VRAM, which have been fetched ahead, which are still to come
     const int base = l * NE; hits_.clear(); fresh_.clear(); ready_.swap(ahead_); ahead_.clear(); std::vector<uint8_t> here(NE, 0); for (const Group& g : ready_) for (int i = 0; i < g.n; ++i) { here[(size_t) (g.id[i] - base)] = 1; wasted_ += count_[(size_t) (g.id[i] - base)] == 0; }
-    const int slots = places_ / kGroup; std::vector<int> miss; for (int e = 0; e < NE; ++e) if (count_[(size_t) e]) { if (k.vslot_[(size_t) (base + e)] >= 0) hits_.push_back(e); else if (!here[(size_t) e]) miss.push_back(e); }
+    const int slots = places_ / kGroup; std::vector<int> miss; for (int e = 0; e < NE; ++e) if (count_[(size_t) e]) { if (k.whole(base + e)) hits_.push_back(e); else if (!here[(size_t) e]) miss.push_back(e); }
     std::sort(hits_.begin(), hits_.end(), [&](int a, int b) { return count_[(size_t) a] > count_[(size_t) b]; });
-    auto group = [&](std::vector<Group>& to, const std::vector<int>& ids) { for (size_t i = 0; i < ids.size(); i += kGroup) { Group g{next_, 0, {}}; next_ = (next_ + 1) % slots; for (size_t j = i; j < std::min(ids.size(), i + kGroup); ++j) { g.id[g.n++] = ids[j]; k.in_ram(ids[j]); ++fetched_; } to.push_back(g); } };
+    auto group = [&](std::vector<Group>& to, const std::vector<int>& ids) { for (size_t i = 0; i < ids.size(); i += kGroup) { Group g{next_, 0, {}}; next_ = (next_ + 1) % slots; for (size_t j = i; j < std::min(ids.size(), i + kGroup); ++j) { g.id[g.n++] = ids[j]; if (k.vslot_[(size_t) ids[j]] < 0) k.in_ram(ids[j]); ++fetched_; } to.push_back(g); } };
     for (int& e : miss) e += base; group(fresh_, miss);
     if (ahead && l + 1 < NL - 1) {      // the next layer's likely ones that are not in VRAM, as many as the ring holds
-        std::vector<int> o; double all = 0; const size_t b = (size_t) (l + 1) * NE; for (int e = 0; e < NE; ++e) all += k.uses_[b + (size_t) e] + 0.5; for (int e = 0; e < NE; ++e) if (k.vslot_[b + (size_t) e] < 0 && (k.uses_[b + (size_t) e] + 0.5) * NP * n > 1.2 * all) o.push_back((int) b + e); std::sort(o.begin(), o.end(), [&](int x, int y) { return k.uses_[(size_t) x] > k.uses_[(size_t) y]; }); if ((int) o.size() > (slots - 1) * kGroup) o.resize((size_t) (slots - 1) * kGroup); group(ahead_, o);
+        std::vector<int> o; double all = 0; const size_t b = (size_t) (l + 1) * NE; for (int e = 0; e < NE; ++e) all += k.uses_[b + (size_t) e] + 0.5; for (int e = 0; e < NE; ++e) if (!k.whole((int) b + e) && (k.uses_[b + (size_t) e] + 0.5) * NP * n > 1.2 * all) o.push_back((int) b + e); std::sort(o.begin(), o.end(), [&](int x, int y) { return k.uses_[(size_t) x] > k.uses_[(size_t) y]; }); if ((int) o.size() > (slots - 1) * kGroup) o.resize((size_t) (slots - 1) * kGroup); group(ahead_, o);
     }
     t_route_ += now_us() - t0; lap("routing");
     for (int t = 0; t < NT; ++t) {
